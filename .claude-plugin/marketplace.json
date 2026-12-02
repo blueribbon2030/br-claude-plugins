@@ -1,0 +1,17 @@
+{
+  "name": "blueribbon",
+  "owner": {
+    "name": "Blue Ribbon Data Engineering"
+  },
+  "metadata": {
+    "description": "Blue Ribbon's internal Claude plugins."
+  },
+  "plugins": [
+    {
+      "name": "br-data",
+      "source": "./plugins/br-data",
+      "description": "Ask questions of RYZE, KODE and OWEST club data: one Snowflake connector per club plus the warehouse skill (table catalog, join keys, dashboard metric definitions).",
+      "category": "data"
+    }
+  ]
+}

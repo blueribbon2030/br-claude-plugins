@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "snowflake-ryze": {
+      "type": "http",
+      "url": "https://jqkeqxz-bt29555.snowflakecomputing.com/api/v2/databases/RYZE_PRODUCTION/schemas/MCP/mcp-servers/BR_WAREHOUSE"
+    },
+    "snowflake-kode": {
+      "type": "http",
+      "url": "https://tuewren-sxb29978.snowflakecomputing.com/api/v2/databases/KODE_PRODUCTION/schemas/MCP/mcp-servers/BR_WAREHOUSE"
+    },
+    "snowflake-owest": {
+      "type": "http",
+      "url": "https://tgyzhpu-ef93378.snowflakecomputing.com/api/v2/databases/OWEST_PRODUCTION/schemas/MCP/mcp-servers/BR_WAREHOUSE"
+    }
+  }
+}

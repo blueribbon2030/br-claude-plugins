@@ -1,0 +1,9 @@
+{
+  "name": "br-data",
+  "version": "0.1.0",
+  "description": "Ask questions of RYZE, KODE and OWEST club data: one Snowflake connector per club plus the warehouse skill (table catalog, join keys, dashboard metric definitions).",
+  "author": {
+    "name": "Blue Ribbon Data Engineering"
+  },
+  "keywords": ["snowflake", "data-warehouse", "clubs", "ryze", "kode", "owest"]
+}

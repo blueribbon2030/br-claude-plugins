@@ -1,0 +1,301 @@
+# Gym
+
+Gym membership bookings and their wallet payments. Behind the Gym page of the Sports dashboard.
+
+A member books a gym plan (`DIM_GYM_SUBSCRIPTION_PLANS`: duration in days, price, how many members it covers, freeze and guest rules) and pays from the wallet.
+
+## Which table answers what
+
+| Question | Table | Grain |
+|---|---|---|
+| Gym revenue and refunds, on the payment date | `FACT_GYM_TRANSACTIONS` | one wallet transaction |
+| Memberships sold, cancelled, currently active | `FACT_GYM_BOOKINGS` | one booking |
+| Revenue recognised month by month across a long plan | `FACT_GYM_TRANSACTIONS_PERIODS` | transaction × plan month |
+| Memberships spread month by month across a long plan | `FACT_GYM_BOOKINGS_PERIODS` | booking × plan month |
+| People covered, where one plan covers a couple or family | `FACT_GYM_BOOKINGS_PER_MEMBER`, `FACT_GYM_TRANSACTIONS_PER_MEMBER` | parent row × covered member |
+
+The dashboard reads the two parent facts. Use the `_PERIODS` copies only for month-by-month recognition (sum `PERIOD_AMOUNT`, never `AMOUNT`) and the `_PER_MEMBER` copies only for head counts.
+
+## Join map
+
+```
+all gym facts
+  .SUBSCRIPTION_PLAN_ID -> DIM_GYM_SUBSCRIPTION_PLANS.SUBSCRIPTION_PLAN_SK
+  .BOOKED_BY / .BOOKED_FOR -> DIM_MEMBERS.MEMBER_SK
+  .PAYMENT_METHOD_ID / .PAYMENT_MEDIUM_ID -> DIM_PAYMENTS_METHOD / _MEDIUM
+  .TRANSACTION_CREATED_AT (payment date), .START_DATE_ID, .END_DATE_ID, .CUT_OFF_DATE_ID -> DIM_DATE.DATE_KEY
+  .TRANSACTION_ID        links a booking to its wallet transaction
+FACT_GYM_TRANSACTIONS.MERCHANT_ID -> DIM_MERCHANTS.MERCHANT_SK
+_PERIODS tables: .PERIOD_INDEX, .PERIOD_COUNT, .PERIOD_START_DATE / .PERIOD_END_DATE -> DIM_DATE.DATE_KEY
+_PER_MEMBER tables: .MEMBER_ROW_ID (key), .MEMBER_SEQ, .MEMBER_COUNT, .IS_PRIMARY_MEMBER
+```
+
+The dashboard dates every gym metric by `TRANSACTION_CREATED_AT`.
+
+## Metrics
+
+Aliases: `t` = `FACT_GYM_TRANSACTIONS`, `b` = `FACT_GYM_BOOKINGS`. Purchase = type 1, refund = type 2, `ok` = status 1.
+
+| Metric | Definition | SQL expression |
+|---|---|---|
+| Gym Refund | Successful gym refunds | `SUM(IFF(t.TRANSACTION_TYPE_ID = 2, t.AMOUNT, 0))` where ok |
+| Gym Net Revenue | Successful purchases minus refunds | `SUM(IFF(t.TRANSACTION_TYPE_ID = 1, t.AMOUNT, -t.AMOUNT))` where type in (1, 2) and ok |
+| Gym Bookings | Memberships sold | `COUNT_IF(b.TRANSACTION_TYPE_ID = 1)` where ok |
+| Gym subs Refund | Memberships refunded | `COUNT_IF(b.TRANSACTION_TYPE_ID = 2)` where ok |
+
+## Reference queries
+
+Monthly gym revenue and memberships by plan:
+
+```sql
+WITH revenue AS (
+    SELECT t.TRANSACTION_CREATED_AT AS date_key, t.SUBSCRIPTION_PLAN_ID,
+           SUM(IFF(t.TRANSACTION_TYPE_ID = 1, t.AMOUNT, -t.AMOUNT)) AS gym_net_revenue,
+           SUM(IFF(t.TRANSACTION_TYPE_ID = 2, t.AMOUNT, 0))         AS gym_refund,
+           0 AS gym_bookings, 0 AS gym_subs_refund
+    FROM DATA_WAREHOUSE.FACT_GYM_TRANSACTIONS t
+    WHERE t.TRANSACTION_STATUS_ID = 1 AND t.TRANSACTION_TYPE_ID IN (1, 2)
+    GROUP BY 1, 2
+), bookings AS (
+    SELECT b.TRANSACTION_CREATED_AT AS date_key, b.SUBSCRIPTION_PLAN_ID,
+           0 AS gym_net_revenue, 0 AS gym_refund,
+           COUNT_IF(b.TRANSACTION_TYPE_ID = 1) AS gym_bookings,
+           COUNT_IF(b.TRANSACTION_TYPE_ID = 2) AS gym_subs_refund
+    FROM DATA_WAREHOUSE.FACT_GYM_BOOKINGS b
+    WHERE b.TRANSACTION_STATUS_ID = 1
+    GROUP BY 1, 2
+)
+SELECT d.YEAR, d.MONTH, p.NAME AS plan,
+       SUM(x.gym_net_revenue) AS gym_net_revenue, SUM(x.gym_refund) AS gym_refund,
+       SUM(x.gym_bookings) AS gym_bookings, SUM(x.gym_subs_refund) AS gym_subs_refund
+FROM (SELECT * FROM revenue UNION ALL SELECT * FROM bookings) x
+JOIN DATA_WAREHOUSE.DIM_DATE d ON d.DATE_KEY = x.date_key
+LEFT JOIN DATA_WAREHOUSE.DIM_GYM_SUBSCRIPTION_PLANS p ON p.SUBSCRIPTION_PLAN_SK = x.SUBSCRIPTION_PLAN_ID
+GROUP BY d.YEAR, d.MONTH, p.NAME
+ORDER BY d.YEAR, d.MONTH, plan;
+```
+
+Memberships running on a given day (not a dashboard metric):
+
+```sql
+SELECT COUNT(*) AS memberships_running
+FROM DATA_WAREHOUSE.FACT_GYM_BOOKINGS b
+WHERE b.TRANSACTION_TYPE_ID = 1 AND b.TRANSACTION_STATUS_ID = 1 AND b.IS_CANCELLED = 0
+  AND 20261001 BETWEEN b.START_DATE_ID AND b.END_DATE_ID;
+```
+
+## Traps
+
+- **Bookings outnumber payments.** Most gym bookings have `AMOUNT = 0` and no wallet transaction, so `FACT_GYM_BOOKINGS` has far more rows than `FACT_GYM_TRANSACTIONS`. Revenue comes from transactions only. To count paid memberships, add `b.AMOUNT > 0`.
+- **`BOOKING_STATUS`** (`upcoming`, `active`, `expired`) is computed as of the last dbt run. For a status on another date, compare `START_DATE_ID` / `END_DATE_ID` yourself as in the second query.
+- **Test plans** exist (`DIM_GYM_SUBSCRIPTION_PLANS.IS_TESTING`); exclude them when listing plans on offer.
+- **Compute revenue and bookings separately**, then combine, as the first query does. Joining the two facts row to row multiplies amounts.
+
+<!-- CATALOG:START (generated by scripts/build.py from the dbt yml; edit the yml, not this block) -->
+## Table catalog
+
+Schema `DATA_WAREHOUSE`. Row counts are a OWEST_PRODUCTION snapshot (2026-10-11): use them to spot empty tables, not as facts. `[PII]` marks personal data.
+
+### FACT_GYM_BOOKINGS — 347 rows
+
+One row per gym membership bought, for example a 365-day membership a member bought in the app for themselves, with its plan, start and end dates, amount and whether it was later cancelled. Built from the app's gym bookings (staging gym_bookings) joined to the app payment that paid for each one (staging transactions) and to the plan and member dimensions. Count memberships here: Gym Bookings = rows with transaction_type_id = 1 and transaction_status_id = 1, and cancelled memberships = transaction_type_id = 2; a membership running on a given day also needs is_cancelled = 0 and the day between start_date_id and end_date_id. Take revenue and refunds from fact_gym_transactions, not from amount here: this table shows no refunds and a membership can have amount 0. A plan for several people (Couple) is still one row: use fact_gym_bookings_per_member for head counts and fact_gym_bookings_periods to spread memberships over months. The dashboard dates gym metrics by transaction_created_at. Build: incremental merge on id; memberships created or changed since the last run are re-read.
+
+- `ID` VARCHAR — Key of the membership row: hash of the app payment (transactions.id) that paid for it. One payment pays one membership, so it identifies the membership.
+- `TRANSACTION_ID` VARCHAR — Wallet transaction id of the payment (Paymob Sync id, from transactions.wallet_txn_id). Matches fact_gym_transactions.transaction_id. Empty when the payment never reached the wallet.
+- `BRANCH_ID` INT — Club branch of the payment (dim_branches.branch_sk).
+- `TRANSACTION_TYPE_ID` INT — Not a payment type here: 1 = membership not cancelled, 2 = membership cancelled (reusing the purchase / refund codes of dim_transactions_types.type_sk). The refund money itself is in fact_gym_transactions.
+- `TRANSACTION_STATUS_ID` INT — Status of the payment for the membership (dim_transactions_status.status_sk): 1 success, 2 failed, 3 pending. Keep 1 for memberships actually paid.
+- `PAYMENT_METHOD_ID` INT — How the membership was paid (dim_payments_method.payment_method_sk): 1 wallet (almost always) or 2 visa.
+- `PAYMENT_MEDIUM_ID` INT — Where the membership was bought (dim_payments_medium.payment_medium_sk): 1 app (member app) or 4 admin_panel (staff).
+- `MODULE_ID` INT — App service of the payment (dim_modules.module_sk). Always 5 (gym).
+- `BOOKED_BY` VARCHAR — Member who bought and paid for the membership (dim_members.member_sk).
+- `BOOKED_FOR` VARCHAR — Member the membership is for (dim_members.member_sk). Same as booked_by or a family member. On a plan for several people only this one person is recorded.
+- `SUBSCRIPTION_PLAN_ID` VARCHAR — Plan bought (dim_gym_subscription_plans.subscription_plan_sk), despite the _id name.
+- `AMOUNT` FLOAT — Amount charged for the membership: the plan price (or offer price) minus the member's personal discount. Can be 0. Not reduced when the membership is cancelled; for revenue and refunds use fact_gym_transactions.
+- `START_DATE_ID` INT — First day of gym access, normally the purchase day (YYYYMMDD; dim_date.date_key).
+- `END_DATE_ID` INT — Last day of gym access, normally start + the plan's days - 1 (YYYYMMDD; dim_date.date_key). Can differ from the plan length when dates were adjusted.
+- `CUT_OFF_DATE_ID` INT — Last day the membership can be renewed (YYYYMMDD; dim_date.date_key). Equals end_date_id while renewal is not active in the app.
+- `GUEST_INVITATIONS` INT — Guest invitations granted with this membership. The app sets 0 on every membership today.
+- `IS_CANCELLED` INT — 1 = the membership was cancelled through an accepted cancellation request (the refund is in fact_gym_transactions); 0 = not cancelled. Same as transaction_type_id = 2.
+- `BOOKING_STATUS` VARCHAR — upcoming, active or expired: start and end dates compared with the day of the last dbt run. Ignores cancellation, so a cancelled membership shows active until its end date; add is_cancelled = 0. For another day compare start_date_id and end_date_id yourself.
+- `TRANSACTION_CREATED_AT` INT — Day of the payment (YYYYMMDD; dim_date.date_key). The dashboard dates gym metrics by this.
+- `CREATED_AT` TIMESTAMP_TZ — When the membership was bought in the app.
+- `UPDATED_AT` TIMESTAMP_TZ — When the membership was last changed in the app, e.g. cancelled. Empty if never changed.
+
+### FACT_GYM_BOOKINGS_PERIODS — 446 rows
+
+Monthly copy of fact_gym_bookings: one row per membership per plan month, so a 365-day membership bought mid-month becomes 12 rows, the first from the start day to that month's end and the others on calendar months. Built from fact_gym_bookings and the plan length in dim_gym_subscription_plans: period_count = days_duration / 30 rounded, and only plans of two months or more are split; shorter passes, cancelled memberships (transaction_type_id = 2) and rows with no plan stay one row. The plan length sets the number of rows, not the start-to-end span, so a membership whose end date moved later gets a longer last period, not an extra one. period_amount spreads amount over the periods and is the only summable measure; amount and every other membership column repeat on each period row, so count memberships with COUNT(DISTINCT id) or period_index = 1. Keep the parent's filters (transaction_status_id = 1) and use period_start_date / period_end_date to see which memberships ran in a month; this spreads the membership value, not cash, so for recognised revenue use fact_gym_transactions_periods. Build: incremental merge on (id, period_index); when a split membership is later cancelled, its old period rows after the first are not removed, so a full refresh is needed to clean them.
+
+- `ID` VARCHAR — Membership key from fact_gym_bookings, repeated once per period; the row key is (id, period_index). Count memberships with COUNT(DISTINCT id).
+- `TRANSACTION_ID` VARCHAR — Wallet transaction id of the membership's payment (Paymob Sync id). Matches fact_gym_transactions.transaction_id. Repeated on every period row.
+- `BRANCH_ID` INT — Club branch of the payment (dim_branches.branch_sk).
+- `TRANSACTION_TYPE_ID` INT — 1 = membership not cancelled, 2 = membership cancelled (purchase / refund codes of dim_transactions_types.type_sk). Cancelled memberships are never split.
+- `TRANSACTION_STATUS_ID` INT — Status of the payment (dim_transactions_status.status_sk): 1 success, 2 failed, 3 pending. Keep 1.
+- `PAYMENT_METHOD_ID` INT — How the membership was paid (dim_payments_method.payment_method_sk): 1 wallet or 2 visa.
+- `PAYMENT_MEDIUM_ID` INT — Where it was bought (dim_payments_medium.payment_medium_sk): 1 app or 4 admin_panel.
+- `MODULE_ID` INT — App service of the payment (dim_modules.module_sk). Always 5 (gym).
+- `BOOKED_BY` VARCHAR — Member who bought the membership (dim_members.member_sk).
+- `BOOKED_FOR` VARCHAR — Member the membership is for (dim_members.member_sk).
+- `SUBSCRIPTION_PLAN_ID` VARCHAR — Plan bought (dim_gym_subscription_plans.subscription_plan_sk); its days_duration sets period_count.
+- `AMOUNT` FLOAT — Full membership amount, repeated on every period row. Do not SUM here; use period_amount.
+- `START_DATE_ID` INT — First day of the whole membership (YYYYMMDD; dim_date.date_key). Same on every period row.
+- `END_DATE_ID` INT — Last day of the whole membership (YYYYMMDD; dim_date.date_key). Same on every period row.
+- `CUT_OFF_DATE_ID` INT — Renewal cut-off of the membership, equal to end_date_id today (YYYYMMDD; dim_date.date_key).
+- `GUEST_INVITATIONS` INT — Guest invitations granted with the membership; 0 today.
+- `IS_CANCELLED` INT — 1 = the membership was cancelled, 0 = not. Same as transaction_type_id = 2.
+- `BOOKING_STATUS` VARCHAR — upcoming, active or expired for the whole membership as of the last dbt run, not for this period. Ignores cancellation.
+- `TRANSACTION_CREATED_AT` INT — Day of the payment (YYYYMMDD; dim_date.date_key). Same on every period row.
+- `CREATED_AT` TIMESTAMP_TZ — When the membership was bought in the app.
+- `UPDATED_AT` TIMESTAMP_TZ — When the membership was last changed in the app, e.g. cancelled. Empty if never changed.
+- `PERIOD_COUNT` INT — Number of monthly rows the membership was split into: days_duration / 30 rounded for plans of two months or more, otherwise 1.
+- `PERIOD_INDEX` INT — Month number within the membership, 1 to period_count. period_index = 1 gives one row per membership.
+- `PERIOD_START_DATE` INT — First day of this period (YYYYMMDD; dim_date.date_key): the membership start day for period 1, the 1st of the month for later periods.
+- `PERIOD_END_DATE` INT — Last day of this period (YYYYMMDD; dim_date.date_key): the month end, except the last period, which runs to end_date_id when that is later. Unsplit rows end on end_date_id.
+- `PERIOD_AMOUNT` FLOAT — This period's share of amount: a flat monthly rate (plan price / period_count, or amount / period_count when the member paid less), with the remainder in period 1, so the periods add up to amount. The only measure safe to SUM here.
+
+### FACT_GYM_BOOKINGS_PER_MEMBER — 347 rows
+
+Per-person copy of fact_gym_bookings: one row per membership per person it covers, so a Couple membership becomes 2 rows and a single membership stays 1. Built from fact_gym_bookings and member_count in dim_gym_subscription_plans (derived from the plan name); memberships with no plan stay one row, so every parent row is here. Only the first row (is_primary_member = true) carries the real booked_for and the full amount; the extra seats have booked_for empty and amount 0, so SUM(amount) still equals the parent fact. Use it for head counts: COUNT(*) gives people covered, COUNT(DISTINCT booked_for) misses the unnamed extra seats, and COUNT(DISTINCT id) gives memberships. Apply the parent's filters (transaction_type_id = 1, transaction_status_id = 1, and is_cancelled = 0 for memberships still running); cancelled memberships fan out the same way. Build: incremental merge on member_row_id; needs a full refresh when a plan's member_count changes, otherwise stale seat rows stay.
+
+- `MEMBER_ROW_ID` VARCHAR — Key of the row: hash of (id, member_seq).
+- `ID` VARCHAR — Membership key from fact_gym_bookings, repeated once per covered person. Count memberships with COUNT(DISTINCT id).
+- `TRANSACTION_ID` VARCHAR — Wallet transaction id of the membership's payment (Paymob Sync id). Repeated on every seat row.
+- `BRANCH_ID` INT — Club branch of the payment (dim_branches.branch_sk).
+- `TRANSACTION_TYPE_ID` INT — 1 = membership not cancelled, 2 = membership cancelled (purchase / refund codes of dim_transactions_types.type_sk).
+- `TRANSACTION_STATUS_ID` INT — Status of the payment (dim_transactions_status.status_sk): 1 success, 2 failed, 3 pending. Keep 1.
+- `PAYMENT_METHOD_ID` INT — How the membership was paid (dim_payments_method.payment_method_sk): 1 wallet or 2 visa.
+- `PAYMENT_MEDIUM_ID` INT — Where it was bought (dim_payments_medium.payment_medium_sk): 1 app or 4 admin_panel.
+- `MODULE_ID` INT — App service of the payment (dim_modules.module_sk). Always 5 (gym).
+- `BOOKED_BY` VARCHAR [PII] — Member who bought the membership (dim_members.member_sk), repeated on every seat row.
+- `BOOKED_FOR` VARCHAR [PII] — Member the membership is for (dim_members.member_sk), on the primary row only. Empty on extra seats: the other people on a plan for several people are not recorded.
+- `SUBSCRIPTION_PLAN_ID` VARCHAR — Plan bought (dim_gym_subscription_plans.subscription_plan_sk); its member_count sets the number of seat rows.
+- `AMOUNT` FLOAT — Membership amount on the primary row, 0 on extra seats. Safe to SUM: totals match fact_gym_bookings.
+- `START_DATE_ID` INT — First day of gym access (YYYYMMDD; dim_date.date_key).
+- `END_DATE_ID` INT — Last day of gym access (YYYYMMDD; dim_date.date_key).
+- `CUT_OFF_DATE_ID` INT — Renewal cut-off, equal to end_date_id today (YYYYMMDD; dim_date.date_key).
+- `GUEST_INVITATIONS` INT — Guest invitations granted with the membership; 0 today.
+- `IS_CANCELLED` INT — 1 = the membership was cancelled, 0 = not. Same as transaction_type_id = 2.
+- `BOOKING_STATUS` VARCHAR — upcoming, active or expired as of the last dbt run, from the membership dates. Ignores cancellation; add is_cancelled = 0.
+- `TRANSACTION_CREATED_AT` INT — Day of the payment (YYYYMMDD; dim_date.date_key).
+- `CREATED_AT` TIMESTAMP_TZ — When the membership was bought in the app.
+- `UPDATED_AT` TIMESTAMP_TZ — When the membership was last changed in the app, e.g. cancelled. Empty if never changed.
+- `MEMBER_COUNT` INT — People the membership covers: the plan's member_count, 1 when the plan is for one person or unknown.
+- `MEMBER_SEQ` INT — Seat number within the membership, 1 to member_count.
+- `IS_PRIMARY_MEMBER` BOOLEAN — True on seat 1, the row that carries the real booked_for and the amount.
+
+### FACT_GYM_TRANSACTIONS — 41 rows
+
+One row per wallet transaction at a gym merchant, for example a member paying a 365-day membership from the wallet (purchase) or the money paid back when it was cancelled (refund). Built from the wallet provider's ledger (staging sync_transactions, gym merchants only, settlements excluded), linked to the app payment (staging transactions) and to the gym booking it paid or, for a refund, the booking whose cancellation it refunds. This is the source of gym revenue: Gym Net Revenue = SUM(amount) of purchases (transaction_type_id = 1) minus refunds (2) with transaction_status_id = 1, and Gym Refund = SUM(amount) of the refunds; amount is always positive, so subtract refunds yourself. Refund rows have is_cancelled and booking_status empty, so do not filter on those columns when computing revenue. Some wallet transactions have no matching app payment: they count in revenue but have no member, plan, branch, payment method or module, so plan breakdowns show them as unknown. The wallet status is the one at first load and is not updated later. Build: incremental merge on id; each run re-reads the last three days of wallet transactions plus any whose booking changed, because the app tables can arrive later than the wallet ledger.
+
+- `ID` VARCHAR — Key of the row: hash of the wallet transaction id.
+- `TRANSACTION_ID` VARCHAR — Wallet transaction id in Paymob Sync (sync_transactions.id). Matches fact_gym_bookings.transaction_id for the membership's payment.
+- `BRANCH_ID` INT — Club branch of the matching app payment (dim_branches.branch_sk). Empty when the wallet transaction has no app payment.
+- `TRANSACTION_TYPE_ID` INT — Wallet transaction type (dim_transactions_types.type_sk): 1 purchase (membership paid), 2 refund (money returned on a cancellation).
+- `TRANSACTION_STATUS_ID` INT — Wallet status when the row was first loaded (dim_transactions_status.status_sk): 1 success, 2 failed. Not updated afterwards. Keep 1 for money that moved.
+- `MERCHANT_ID` INT — Gym merchant in the wallet that received the payment or paid the refund (dim_merchants.merchant_sk).
+- `AMOUNT` FLOAT — Amount moved, always positive for both purchases and refunds. Safe to SUM once filtered to status 1; subtract refunds (type 2) for net revenue.
+- `PAYMENT_METHOD_ID` INT — How the app payment was made (dim_payments_method.payment_method_sk): 1 wallet. Empty when there is no app payment.
+- `PAYMENT_MEDIUM_ID` INT — Where the app payment was made (dim_payments_medium.payment_medium_sk): 1 app or 4 admin_panel. Empty when there is no app payment.
+- `MODULE_ID` INT — App service of the payment (dim_modules.module_sk): 5 gym. Empty when there is no app payment.
+- `BOOKED_BY` VARCHAR — Member who bought the paid or refunded membership (dim_members.member_sk). Empty when no membership is linked.
+- `BOOKED_FOR` VARCHAR — Member the paid or refunded membership is for (dim_members.member_sk). Empty when no membership is linked.
+- `SUBSCRIPTION_PLAN_ID` VARCHAR — Plan of the paid or refunded membership (dim_gym_subscription_plans.subscription_plan_sk). Empty when no membership is linked.
+- `START_DATE_ID` INT — First day of the linked membership; for a refund, the start of the cancelled membership; for rows with no membership, the transaction day (YYYYMMDD; dim_date.date_key).
+- `END_DATE_ID` INT — Last day of the paid or refunded membership (YYYYMMDD; dim_date.date_key). Empty when no membership is linked.
+- `CUT_OFF_DATE_ID` INT — Renewal cut-off of the linked membership, equal to end_date_id today (YYYYMMDD; dim_date.date_key). Empty when no membership is linked.
+- `PREVIOUS_PLAN_ID` VARCHAR — Meant to hold the wallet transaction of the membership this one renews, but the app does not record renewals. Empty on purchases; on refunds it wrongly repeats the row's own transaction_id. Do not use.
+- `GUEST_INVITATIONS` INT — Guest invitations of the linked membership; 0 today. Empty when no membership is linked.
+- `IS_CANCELLED` INT — On purchases: 1 when the membership was later cancelled, 0 when not. Empty on refunds and on rows with no membership.
+- `BOOKING_STATUS` VARCHAR — Status of the paid membership as of the last dbt run: active or expired (upcoming if it starts later). Ignores cancellation. Empty on refunds and on rows with no membership.
+- `TRANSACTION_CREATED_AT` INT — Day of the wallet transaction (YYYYMMDD; dim_date.date_key). The dashboard dates gym revenue and refunds by this.
+- `CREATED_AT` TIMESTAMP_TZ — When the wallet transaction happened (Cairo local time).
+- `UPDATED_AT` TIMESTAMP_TZ — When the paid membership was last changed in the app, e.g. cancelled. Empty on most rows and on refunds.
+
+### FACT_GYM_TRANSACTIONS_PERIODS — 140 rows
+
+Monthly copy of fact_gym_transactions for revenue recognition: one row per wallet transaction per plan month, so the payment for a 365-day membership becomes 12 rows that each carry one month's share. Built from fact_gym_transactions and the plan length in dim_gym_subscription_plans with the same rule as fact_gym_bookings_periods: purchases (transaction_type_id = 1) on plans of two months or more are split, while refunds, short passes and rows with no linked membership stay one row. period_amount is the only summable measure (amount repeats on every period row): recognised net revenue for a month = SUM(period_amount) of purchases minus refunds whose period falls in that month, with transaction_status_id = 1. Refunds are not spread: a refund is one row whose period_start_date is the start of the cancelled membership (not the refund day), and the original purchase keeps all its later months, so cancellations are not reversed month by month; use transaction_created_at for when the refund happened. Build: incremental merge on (id, period_index); each run re-reads the last three days plus transactions whose membership changed.
+
+- `ID` VARCHAR — Wallet transaction key from fact_gym_transactions, repeated once per period; the row key is (id, period_index). Count transactions with COUNT(DISTINCT id).
+- `TRANSACTION_ID` VARCHAR — Wallet transaction id in Paymob Sync (sync_transactions.id). Repeated on every period row.
+- `BRANCH_ID` INT — Club branch of the matching app payment (dim_branches.branch_sk). Empty when there is no app payment.
+- `TRANSACTION_TYPE_ID` INT — Wallet transaction type (dim_transactions_types.type_sk): 1 purchase (can be split), 2 refund (always one row).
+- `TRANSACTION_STATUS_ID` INT — Wallet status when first loaded (dim_transactions_status.status_sk): 1 success, 2 failed. Keep 1.
+- `MERCHANT_ID` INT — Gym merchant in the wallet (dim_merchants.merchant_sk).
+- `AMOUNT` FLOAT — Full transaction amount, always positive, repeated on every period row. Do not SUM here; use period_amount.
+- `PAYMENT_METHOD_ID` INT — How the app payment was made (dim_payments_method.payment_method_sk): 1 wallet. Empty when there is no app payment.
+- `PAYMENT_MEDIUM_ID` INT — Where the app payment was made (dim_payments_medium.payment_medium_sk): 1 app or 4 admin_panel. Empty when there is no app payment.
+- `MODULE_ID` INT — App service of the payment (dim_modules.module_sk): 5 gym. Empty when there is no app payment.
+- `BOOKED_BY` VARCHAR — Member who bought the paid or refunded membership (dim_members.member_sk). Empty when no membership is linked.
+- `BOOKED_FOR` VARCHAR — Member the paid or refunded membership is for (dim_members.member_sk). Empty when no membership is linked.
+- `SUBSCRIPTION_PLAN_ID` VARCHAR — Plan of the paid or refunded membership (dim_gym_subscription_plans.subscription_plan_sk); its days_duration sets period_count. Empty when no membership is linked.
+- `START_DATE_ID` INT — First day of the linked membership (for a refund, of the cancelled membership), else the transaction day (YYYYMMDD; dim_date.date_key).
+- `END_DATE_ID` INT — Last day of the linked membership (YYYYMMDD; dim_date.date_key). Empty when no membership is linked.
+- `CUT_OFF_DATE_ID` INT — Renewal cut-off of the linked membership, equal to end_date_id today (YYYYMMDD; dim_date.date_key). Empty when no membership is linked.
+- `GUEST_INVITATIONS` INT — Guest invitations of the linked membership; 0 today. Empty when no membership is linked.
+- `PREVIOUS_PLAN_ID` VARCHAR — Meant to hold the wallet transaction of the membership this one renews; renewals are not recorded. Empty on purchases and wrongly equal to transaction_id on refunds. Do not use.
+- `IS_CANCELLED` INT — On purchases: 1 when the membership was later cancelled (its months are still spread), 0 when not. Empty on refunds and rows with no membership.
+- `BOOKING_STATUS` VARCHAR — Status of the whole paid membership as of the last dbt run (active, expired, upcoming), not of this period. Ignores cancellation; empty on refunds and rows with no membership.
+- `TRANSACTION_CREATED_AT` INT — Day of the wallet transaction (YYYYMMDD; dim_date.date_key), i.e. when the money moved. Same on every period row.
+- `CREATED_AT` TIMESTAMP_TZ — When the wallet transaction happened (Cairo local time).
+- `UPDATED_AT` TIMESTAMP_TZ — When the paid membership was last changed in the app. Empty on most rows and on refunds.
+- `PERIOD_COUNT` INT — Number of monthly rows the transaction was split into: days_duration / 30 rounded for purchases on plans of two months or more, otherwise 1.
+- `PERIOD_INDEX` INT — Month number within the membership, 1 to period_count. period_index = 1 gives one row per transaction.
+- `PERIOD_START_DATE` INT — First day of this period (YYYYMMDD; dim_date.date_key): the membership start day for period 1, the 1st of the month for later periods. On a linked refund it is the cancelled membership's start, not the refund day.
+- `PERIOD_END_DATE` INT — Last day of this period (YYYYMMDD; dim_date.date_key): the month end, except the last period, which runs to end_date_id when that is later. Unsplit rows end on end_date_id, or on the start day when there is none.
+- `PERIOD_AMOUNT` FLOAT — This period's share of amount: a flat monthly rate (plan price / period_count, or amount / period_count when the member paid less), with the remainder in period 1, so the periods add up to amount. The only measure safe to SUM here; always positive, so subtract refunds.
+
+### FACT_GYM_TRANSACTIONS_PER_MEMBER — 41 rows
+
+Per-person copy of fact_gym_transactions: one row per wallet transaction per person its membership covers, so the payment for a Couple membership becomes 2 rows and a single membership stays 1. Built from fact_gym_transactions and member_count in dim_gym_subscription_plans (derived from the plan name); rows with no linked plan stay one row, so every parent row is here. Only the first row (is_primary_member = true) carries the real booked_for and the full amount; extra seats have booked_for empty and amount 0, so SUM(amount) still equals the parent fact and revenue can be summed as there (purchases minus refunds, transaction_status_id = 1). Use it for people paid for: count rows of successful purchases (transaction_type_id = 1); refunds of a Couple membership also fan out into 2 rows, and COUNT(DISTINCT booked_for) misses the unnamed seats. Build: incremental merge on member_row_id; needs a full refresh when a plan's member_count changes, otherwise stale seat rows stay.
+
+- `MEMBER_ROW_ID` VARCHAR — Key of the row: hash of (id, member_seq).
+- `ID` VARCHAR — Wallet transaction key from fact_gym_transactions, repeated once per covered person. Count transactions with COUNT(DISTINCT id).
+- `TRANSACTION_ID` VARCHAR — Wallet transaction id in Paymob Sync (sync_transactions.id). Repeated on every seat row.
+- `BRANCH_ID` INT — Club branch of the matching app payment (dim_branches.branch_sk). Empty when there is no app payment.
+- `TRANSACTION_TYPE_ID` INT — Wallet transaction type (dim_transactions_types.type_sk): 1 purchase, 2 refund.
+- `TRANSACTION_STATUS_ID` INT — Wallet status when first loaded (dim_transactions_status.status_sk): 1 success, 2 failed. Keep 1.
+- `MERCHANT_ID` INT — Gym merchant in the wallet (dim_merchants.merchant_sk).
+- `AMOUNT` FLOAT — Transaction amount on the primary row, 0 on extra seats; always positive. Safe to SUM: totals match fact_gym_transactions (subtract refunds for net revenue).
+- `PAYMENT_METHOD_ID` INT — How the app payment was made (dim_payments_method.payment_method_sk): 1 wallet. Empty when there is no app payment.
+- `PAYMENT_MEDIUM_ID` INT — Where the app payment was made (dim_payments_medium.payment_medium_sk): 1 app or 4 admin_panel. Empty when there is no app payment.
+- `MODULE_ID` INT — App service of the payment (dim_modules.module_sk): 5 gym. Empty when there is no app payment.
+- `BOOKED_BY` VARCHAR [PII] — Member who bought the paid or refunded membership (dim_members.member_sk), repeated on every seat row. Empty when no membership is linked.
+- `BOOKED_FOR` VARCHAR [PII] — Member the membership is for (dim_members.member_sk), on the primary row only. Empty on extra seats and when no membership is linked.
+- `SUBSCRIPTION_PLAN_ID` VARCHAR — Plan of the paid or refunded membership (dim_gym_subscription_plans.subscription_plan_sk); its member_count sets the number of seat rows. Empty when no membership is linked.
+- `START_DATE_ID` INT — First day of the linked membership (for a refund, of the cancelled membership), else the transaction day (YYYYMMDD; dim_date.date_key).
+- `END_DATE_ID` INT — Last day of the linked membership (YYYYMMDD; dim_date.date_key). Empty when no membership is linked.
+- `CUT_OFF_DATE_ID` INT — Renewal cut-off of the linked membership, equal to end_date_id today (YYYYMMDD; dim_date.date_key). Empty when no membership is linked.
+- `GUEST_INVITATIONS` INT — Guest invitations of the linked membership; 0 today. Empty when no membership is linked.
+- `PREVIOUS_PLAN_ID` VARCHAR — Meant to hold the wallet transaction of the membership this one renews; renewals are not recorded. Empty on purchases and wrongly equal to transaction_id on refunds. Do not use.
+- `IS_CANCELLED` INT — On purchases: 1 when the membership was later cancelled, 0 when not. Empty on refunds and rows with no membership.
+- `BOOKING_STATUS` VARCHAR — Status of the paid membership as of the last dbt run: active, expired or upcoming. Ignores cancellation; empty on refunds and rows with no membership.
+- `TRANSACTION_CREATED_AT` INT — Day of the wallet transaction (YYYYMMDD; dim_date.date_key).
+- `CREATED_AT` TIMESTAMP_TZ — When the wallet transaction happened (Cairo local time).
+- `UPDATED_AT` TIMESTAMP_TZ — When the paid membership was last changed in the app. Empty on most rows and on refunds.
+- `MEMBER_COUNT` INT — People the membership covers: the plan's member_count, 1 when the plan is for one person or no plan is linked.
+- `MEMBER_SEQ` INT — Seat number within the membership, 1 to member_count.
+- `IS_PRIMARY_MEMBER` BOOLEAN — True on seat 1, the row that carries the real booked_for and the amount.
+
+### DIM_GYM_SUBSCRIPTION_PLANS — 6 rows
+
+One row per gym membership plan members can buy, for example a 30-day membership or a 365-day Couple membership, with its price, length, freeze and guest allowances and the number of people it covers. Built from the app's gym plans (staging gym_subscription_plans); member_count is derived from the plan name. The gym facts join on subscription_plan_id = subscription_plan_sk. Inactive, deleted and test plans (is_testing) stay in the table and old memberships still point to them; staff can sell test plans, so do not drop memberships because their plan is a test plan, only exclude test plans when listing plans on offer. Build: incremental merge on subscription_plan_sk; plans created or changed since the last run are re-read and nothing is deleted.
+
+- `SUBSCRIPTION_PLAN_SK` VARCHAR — Key of the plan in the warehouse (hash of the app plan id). The gym facts point here through subscription_plan_id.
+- `SUBSCRIPTION_PLAN_ID` VARCHAR — Plan id in the app (gym_subscription_plans.id).
+- `NAME` VARCHAR — Plan name shown to members. Plans for several people say so in the name (Couple, or N Members), which is where member_count comes from.
+- `ODOO_ID` VARCHAR — Odoo product id typed in by staff. Mostly the placeholder 0 and not used by the app (meaning not confirmed).
+- `DAYS_DURATION` INT — Length of the membership in days: a membership runs from its start day to start + days_duration - 1. Also sets how many monthly rows the gym _periods facts create (days / 30, rounded).
+- `PRICE` FLOAT — List price of the whole plan.
+- `DISCOUNTED_PRICE` FLOAT — Offer price. When filled, members pay this instead of price (before any personal member discount). Empty = no offer.
+- `SAVE_PERCENTAGE` INT — Saving percentage shown next to the offer price. Display only; empty or 0.
+- `TOTAL_FREEZE_DAYS` INT — Total days a member may pause (freeze) the membership (meaning not confirmed: the app has no freeze logic yet).
+- `MIN_FREEZE_DAYS` INT — Minimum length of one freeze, in days (meaning not confirmed).
+- `GUEST_INVITATIONS` INT — Number of guest invitations included with the plan. The memberships themselves record 0 today.
+- `MEMBER_COUNT` INT — People covered by one membership, derived from the plan name: Couple = 2, 'N Members' = N, anything else 1. Drives the extra seat rows in fact_gym_bookings_per_member and fact_gym_transactions_per_member.
+- `RENEW_BEFORE_EXPIRY` INT — Days before the end date when early renewal opens. Renewal is not active in the app yet (meaning not confirmed).
+- `IS_ACTIVE` BOOLEAN — True when the plan is currently on sale.
+- `IS_TESTING` BOOLEAN — True = hidden from regular members; only staff and testers see it. Staff can still sell it, so memberships on a test plan can be real.
+- `CREATED_AT` TIMESTAMP_TZ — When the plan was created in the app.
+- `UPDATED_AT` TIMESTAMP_TZ — When the plan was last changed in the app. Empty if never edited.
+- `DELETED_AT` TIMESTAMP_TZ — When the plan was deleted in the app (soft delete); the row stays here. Empty = not deleted.
+<!-- CATALOG:END -->
